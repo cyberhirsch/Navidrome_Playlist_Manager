@@ -5,6 +5,7 @@ import requests
 import random
 import string
 import unicodedata
+import csv
 from hashlib import md5
 
 try:
@@ -13,6 +14,12 @@ except ImportError:
     pass
 
 CONFIG_FILE = "config.json"
+
+DEFAULT_ALIASES = {
+    'artist': ['artist', 'artist name', 'band', 'performer'],
+    'album':  ['album', 'album name', 'record'],
+    'title':  ['title', 'song', 'song name', 'track', 'track name'],
+}
 
 # --- All other functions are unchanged and correct ---
 
@@ -29,6 +36,11 @@ def load_config():
     if 'navidrome_password' not in config: config['navidrome_password'] = ""
     if 'local_playlists_path' not in config: config['local_playlists_path'] = default_local_path
     if 'navidrome_playlists_path' not in config: config['navidrome_playlists_path'] = default_navi_path
+    if 'csv_header_mapping' not in config:
+        config['csv_header_mapping'] = DEFAULT_ALIASES
+    else:
+        config['csv_header_mapping'] = {key: value for key, value in config['csv_header_mapping'].items() if key in DEFAULT_ALIASES}
+
     os.makedirs(config['local_playlists_path'], exist_ok=True)
     os.makedirs(config['navidrome_playlists_path'], exist_ok=True)
     return config
@@ -80,6 +92,8 @@ def get_all_songs_cache(config):
     song_cache = {}
     offset = 0
     PAGE_SIZE = 500
+    track_count = 0
+    print('Getting all tracks')
     while True:
         album_list_res = send_api_request(
             config['navidrome_url'], config['navidrome_user'], config['navidrome_password'], 
@@ -91,6 +105,7 @@ def get_all_songs_cache(config):
         albums = album_list_res['albumList2']['album']
         if isinstance(albums, dict): albums = [albums]
         for album in albums:
+            if track_count % 100 == 0: print(f"Processed {track_count} tracks so far...")
             album_detail_res = send_api_request(config['navidrome_url'], config['navidrome_user'], config['navidrome_password'], 'getAlbum', id=album['id'])
             if album_detail_res and 'album' in album_detail_res and 'song' in album_detail_res['album']:
                 songs = album_detail_res['album']['song']
@@ -99,6 +114,7 @@ def get_all_songs_cache(config):
                     if 'path' in song and 'id' in song:
                         normalized_path = song['path'].replace('\\', '/')
                         song_cache[normalized_path] = song
+                        track_count += 1
         if len(albums) < PAGE_SIZE: break
         offset += PAGE_SIZE
     return song_cache
@@ -124,16 +140,60 @@ def download_all_playlists(config):
             except IOError: continue
     return success_count, total_count, ""
 
-def parse_m3u(file_path):
+def parse_m3u(file_path,file_regex=None):
     tracks = []
     try:
+        print('Reading m3u lines')
         with open(file_path, 'r', encoding='utf-8') as f: lines = f.readlines()
-    except Exception: return []
+    except Exception as ex:
+        print(f"Error reading M3U file: {ex}")
+        return []
+    
+    if file_regex is None:
+        file_regex = re.compile(
+            r'^/?(?P<artist>[^:^]+?)\s*\^\s*'
+            r'(?P<album>[^:^]+?)\s*\^\s*'
+            r'(?P<year>\d{4})\s*\^\s*'
+            r'(?P<title>[^:^]+?)'              # title always required
+            r'(?:\s*\^\s*(?P<extra>[^.]+))?'   # extra optional: ^ extra
+            r'(?:\.[^.]+)?$'                   # optional extension
+        )
+    
+    slash_re = re.compile(
+            r'^/?(?P<artist>[^/]+?)/'
+            r'(?P<album>[^/]+?)/'
+            r'(?:(?P<tracknum>\d+)\s*[-_\s]+)?'  # optional tracknum
+            r'(?P<title>[^/.]+)'                 # title
+            r'(?:\.[^.]+)?$'                     # extension
+    )  
+
+    
     for line in lines:
         line = line.strip()
+        print(line)
         if not line or line.startswith('#EXTM3U'): continue
         normalized_line = line.replace('\\', '/')
-        parts = normalized_line.split('/')
+        parts = normalized_line.split('/-')
+        m = file_regex.match(normalized_line)
+        if m:
+            try:
+                artist = m.group("artist")   # "Some Artist"
+                album = m.group("album")     # "Some Album/-Disc 1"
+                cleaned_title = m.group("title")     # "01 - Track Title.flac"
+                tracks.append({'artist': artist.strip(), 'album': album.strip(), 'title': cleaned_title.strip(), 'path': line})
+                continue
+            except IndexError: continue
+            
+        m = slash_re.match(normalized_line)
+        if m:
+            try:
+                artist = m.group("artist")   # "Some Artist"
+                album = m.group("album")     # "Some Album/-Disc 1"
+                cleaned_title = m.group("title")     # "01 - Track Title.flac"
+                tracks.append({'artist': artist.strip(), 'album': album.strip(), 'title': cleaned_title.strip(), 'path': line})
+                continue
+            except IndexError: continue
+            
         if len(parts) >= 3:
             try:
                 artist, filename = parts[0], parts[-1]
@@ -141,7 +201,47 @@ def parse_m3u(file_path):
                 raw_title = os.path.splitext(filename)[0]
                 cleaned_title = re.sub(r'^\s*\d+\s*[-._]?\s*', '', raw_title)
                 tracks.append({'artist': artist.strip(), 'album': album.strip(), 'title': cleaned_title.strip(), 'path': line})
+                continue
             except IndexError: continue
+    print('Returning %s tracks' % len(tracks))
+    return tracks
+
+def normalise_headers(fieldnames,aliases):
+    
+    mapping = {}
+    for canonical, variants in aliases.items():
+        for fieldname in fieldnames:
+            if fieldname.strip().lower() in variants:
+                mapping[fieldname] = canonical
+                break
+    return mapping
+
+def parse_csv(file_path,config):
+    tracks = []
+    try:
+        print('Reading CSV lines')
+        aliases = config.get('csv_header_mapping', DEFAULT_ALIASES)
+        with open(file_path, 'r', encoding='utf-8') as f:
+            reader = csv.DictReader(f)
+            header_map = normalise_headers(reader.fieldnames or [],aliases)
+
+            for row in reader:
+                # Remap row keys to canonical names
+                normalised = {header_map[k]: v for k, v in row.items() if k in header_map}
+
+                track = {
+                    'artist': normalised.get('artist', '').strip(),
+                    'album':  normalised.get('album', '').strip(),
+                    'title':  normalised.get('title', '').strip(),
+                }
+                if not track['artist'] or not track['title']:
+                    continue
+                tracks.append(track)
+    except Exception as ex:
+        print(f"Error reading CSV file: {ex}")
+        return []
+
+    print('Returning %s tracks' % len(tracks))
     return tracks
 
 def merge_playlists(tracks1, tracks2):
@@ -155,6 +255,7 @@ def merge_playlists(tracks1, tracks2):
 
 def search_tracks(config, query, count=50):
     if not query or not all(config.values()): return []
+    print("Searching for tracks \"%s\"" % query)
     res = send_api_request(config['navidrome_url'], config['navidrome_user'], config['navidrome_password'], 'search3', query=query, songCount=count, artistCount=0, albumCount=0)
     if res and res.get('searchResult3', {}).get('song'): 
         songs = res['searchResult3']['song']
@@ -206,10 +307,15 @@ def run_playlist_check(config, local_tracks, song_cache):
     MATCH_THRESHOLD = 75
     SUGGESTION_THRESHOLD = 10
     results = []
+    print('Playlist check start with %s' % len(local_tracks))
     for m3u_track in local_tracks:
         final_match, final_score, status = None, 0, 'missing'
-        normalized_path = m3u_track['path'].replace('\\', '/')
-        cached_match = song_cache.get(normalized_path)
+        if 'path' in m3u_track:
+            normalized_path = m3u_track['path'].replace('\\', '/')
+            cached_match = song_cache.get(normalized_path)
+        else:
+            cached_match = None
+            
         if cached_match:
             final_match, status, final_score = cached_match, 'ok', 100
         else:
@@ -244,5 +350,7 @@ def run_playlist_check(config, local_tracks, song_cache):
                 final_match, final_score, status = best_std_candidate, highest_std_score, 'suggestion'
             else:
                 status = 'missing'
+        print("Adding result for track: \"%s - %s\" | Status: %s | Score: %s" % (m3u_track['artist'], m3u_track['title'], status, final_score))
         results.append({'original_track': m3u_track, 'navidrome_song': final_match, 'status': status, 'score': final_score})
+    print('Playlist check complete with %s results' % len(results))
     return results
